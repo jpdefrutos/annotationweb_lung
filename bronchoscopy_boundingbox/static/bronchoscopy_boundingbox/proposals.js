@@ -924,6 +924,20 @@ function setupProposals() {
     $('#reloadProposalsButton').click(function() { loadAllProposals(true); });
     $('#showProposals').change(function() { setProposalsVisible(this.checked); });
 
+    // S or F2 flips the Show suggestions switch, so it can be put on a foot
+    // pedal. S is left alone in text fields (it types there); F2 works
+    // everywhere. A held key/pedal repeats keydown, which only flips once.
+    $(document).keydown(function(e) {
+        var isS = e.which === 83 && !isTextEntry(e.target);
+        var isF2 = e.which === 113;
+        if (!(isS || isF2) || e.ctrlKey || e.altKey || e.metaKey) return;
+        e.preventDefault();
+        if (e.originalEvent && e.originalEvent.repeat) return;
+        var box = $('#showProposals');
+        box.prop('checked', !box.prop('checked'));
+        setProposalsVisible(box.prop('checked'));
+    });
+
     $('#renameTrackButton').click(renameSelectedTrack);
     $('#acceptTrackButton').click(acceptSelectedTrack);
     $('#rejectTrackButton').click(rejectSelectedTrack);
