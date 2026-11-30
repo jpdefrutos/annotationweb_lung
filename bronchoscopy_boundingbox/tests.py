@@ -411,6 +411,15 @@ class LoneChildTests(MockedRunnerMixin, TestCase):
         rows = self._run({0: one, 1: one})
         self.assertEqual([x["level"] for x in rows], [1, 1])
 
+    def test_refused_lone_child_is_not_kept_by_handback(self):
+        r = lumen.Runner({}, None, None, lumen.Params(levels=2))
+        t2 = r.trackers[2]
+        t2.tracks = {7: {"box": self.A, "lost": 0, "n": 5, "lone": 2}}
+        gone = {9: ((0, 0, 100, 100), 4)}       # a former nested box, now gone as main box
+        ids = t2.update([self.A], lambda js, bs: r._handback(js, bs, gone),
+                        lone=[True], lone_max=2)
+        self.assertEqual(ids, [None])
+
     def test_limit_holds_across_chunks(self):
         video = self._video(4)
         self.assertEqual(self._run(video, chunks=[[0, 1, 2], [3, 4, 5, 6]], lone_child=2),

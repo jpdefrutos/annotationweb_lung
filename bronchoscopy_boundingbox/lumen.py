@@ -562,9 +562,12 @@ class IoUTracker:
     """
     The BronchoTop tracker: match new boxes to each track's last box by IoU
     (Hungarian, threshold iou_thr). Unmatched boxes start new tracks; a track
-    unmatched for more than max_lost frames is removed. No motion model.
-    Additions here: an optional hand-over of tracks from elsewhere (adopt) and,
-    with cover_thr > 0, a second matching pass for boxes that changed size.
+    unmatched for more than max_lost frames is removed. No motion model of
+    its own, but the caller may pass predicted boxes to match against
+    (Runner: nested tracks moved with their parent). Additions here: an
+    optional hand-over of tracks from elsewhere (adopt), lone boxes that may
+    only continue tracks, and, with cover_thr > 0, a second matching pass for
+    boxes that changed size.
     """
 
     def __init__(self, iou_thr, max_lost, new_id, tracks=None, cover_thr=0.0, max_ratio=3.0,
@@ -597,18 +600,21 @@ class IoUTracker:
         out = [None] * len(boxes)
         matched = set()
         is_lone = (lambda j: bool(lone[j])) if lone else (lambda j: False)
+        refused = set()     # lone boxes past lone_max: not kept by adopt either
         for i, j, _ in match(prev, boxes, self.iou_thr):
             t = ids[i]
             n_lone = self.tracks[t].get("lone", 0) + 1 if is_lone(j) else 0
             if n_lone > lone_max:
-                continue                # lone too long: the track goes unmatched
+                refused.add(j)          # lone too long: the track goes unmatched
+                continue
             self.tracks[t] = dict(self.tracks[t], box=boxes[j], lost=0, n=self.tracks[t]["n"] + 1)
             if n_lone or "lone" in self.tracks[t]:
                 self.tracks[t]["lone"] = n_lone
             out[j] = t
             matched.add(t)
         if adopt:
-            for j, (t, entry) in adopt([j for j in range(len(boxes)) if out[j] is None],
+            for j, (t, entry) in adopt([j for j in range(len(boxes))
+                                        if out[j] is None and j not in refused],
                                        boxes).items():
                 if is_lone(j) and lone_max < 1:
                     continue
