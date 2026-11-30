@@ -676,8 +676,14 @@ function recordDragUndo() {
     var b = s.box;
     if (b.x === s.x && b.y === s.y && b.width === s.width && b.height === s.height) return;
     g_annotationHasChanged = true;      // else leaving the image would not ask to save
+    // An adjusted box replaces the same-named box when copied to the next or
+    // previous frame (copyBoxesToFrame), e.g. where an accepted track jumped
+    // to another opening. A box that was never touched does not.
+    var wasAdjusted = !!b.adjusted;
+    b.adjusted = true;
     g_undoStack.push({type: 'custom', undo: function() {
         b.x = s.x; b.y = s.y; b.width = s.width; b.height = s.height;
+        b.adjusted = wasAdjusted;
     }});
     refreshSuggestionNames();
     redrawSequence();
@@ -840,10 +846,27 @@ function goToCopiedFrame(frameNr) {
 // rebuilds the label dropdown once at the end. Shared by copyToNext/
 // copyToPrevious/pasteAllBoxes so a future per-box field only needs to be
 // threaded through in one place instead of three.
-function copyBoxesToFrame(boxes, targetFrameNr) {
+// A box with the same name already on the target frame is kept, unless
+// replaceAdjusted is set and the copied box was moved or resized by hand
+// (box.adjusted): then the target box takes its position and size, and is
+// marked adjusted too, so copying on carries the correction through the rest
+// of an accepted series (e.g. where its track jumped to a smaller opening).
+// Returns the names of the replaced boxes.
+function copyBoxesToFrame(boxes, targetFrameNr, replaceAdjusted) {
+    var replaced = [];
     for (var i = 0; i < boxes.length; i++) {
         var b = boxes[i];
-        addBox(
+        var old = replaceAdjusted && b.adjusted ? boxWithLabel(targetFrameNr, b.label) : null;
+        if (old) {
+            if (old.x !== b.x || old.y !== b.y || old.width !== b.width || old.height !== b.height) {
+                replaced.push(b.label);
+                replaceBoxGeometry(old, b);
+            } else {
+                old.adjusted = true;    // already the same: copying on carries it further
+            }
+            continue;
+        }
+        var copy = addBox(
             targetFrameNr,
             b.x, b.y,
             b.x + b.width,
@@ -852,10 +875,37 @@ function copyBoxesToFrame(boxes, targetFrameNr) {
             b.color,  // preserve color
             true, false, false
         );
+        if (copy && replaceAdjusted && b.adjusted)
+            copy.adjusted = true;
     }
     rebuildLabelDropdown();
     refreshSuggestionNames();
     redrawSequence();
+    return replaced;
+}
+
+function boxWithLabel(frame_nr, label) {
+    var boxes = g_boxes[frame_nr] || [];
+    for (var i = 0; i < boxes.length; i++)
+        if (boxes[i].label === label) return boxes[i];
+    return null;
+}
+
+// Gives box the position and size of src (one Ctrl+Z step).
+function replaceBoxGeometry(box, src) {
+    var before = {x: box.x, y: box.y, width: box.width, height: box.height, adjusted: box.adjusted};
+    box.x = src.x; box.y = src.y; box.width = src.width; box.height = src.height;
+    box.adjusted = true;
+    g_undoStack.push({type: 'custom', undo: function() {
+        box.x = before.x; box.y = before.y; box.width = before.width; box.height = before.height;
+        box.adjusted = before.adjusted;
+    }});
+}
+
+function noticeReplaced(replaced, frameNr) {
+    if (replaced.length === 0) return;
+    showNotice('#copyNotice', 'Replaced "' + replaced.join('", "') + '" on frame ' + frameNr +
+               ' with the adjusted box. Ctrl+Z undoes.');
 }
 
 function copyToNext() {
@@ -863,9 +913,10 @@ function copyToNext() {
         var boxes_to_copy = g_boxes[g_currentFrameNr];
         if (!boxes_to_copy || boxes_to_copy.length === 0) return;
         var nextFrameNr = g_currentFrameNr + 1;
-        copyBoxesToFrame(boxes_to_copy, nextFrameNr);
+        var replaced = copyBoxesToFrame(boxes_to_copy, nextFrameNr, true);
         g_annotationHasChanged = true;
         goToCopiedFrame(nextFrameNr);
+        noticeReplaced(replaced, nextFrameNr);
     }
 }
 
@@ -874,9 +925,10 @@ function copyToPrevious() {
         var boxes_to_copy = g_boxes[g_currentFrameNr];
         if (!boxes_to_copy || boxes_to_copy.length === 0) return;
         var previousFrameNr = g_currentFrameNr - 1;
-        copyBoxesToFrame(boxes_to_copy, previousFrameNr);
+        var replaced = copyBoxesToFrame(boxes_to_copy, previousFrameNr, true);
         g_annotationHasChanged = true;
         goToCopiedFrame(previousFrameNr);
+        noticeReplaced(replaced, previousFrameNr);
     }
 }
 
