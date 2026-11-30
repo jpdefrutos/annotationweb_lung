@@ -1,15 +1,22 @@
 """
 Training-free lumen box proposals (detection + IoU tracking) for the
 bronchoscopy bounding box task, adapted from the lumen scripts (lumen_core.py,
-detect_roi.py, preview_boxes.py). With min_children=1 and min_track_len=1 it
-gives the same boxes and box_ids as lumen_annotate.py.
+detect_roi.py, preview_boxes.py). With min_children=1, min_track_len=1,
+handoff=False, track_cover=0 and child_motion=False it gives the same boxes
+and box_ids as lumen_annotate.py.
 
 Per frame: K-means on intensity inside the scope image, the darkest cluster
 split into blobs gives the main (level-1) boxes; optionally K-means again
 inside each blob gives nested (level-2) boxes. An IoU tracker with Hungarian
 matching links boxes over frames. Additions for the web tool:
 
-  - nested boxes are kept only when a parent has >= min_children of them
+  - nested boxes are kept only when a parent has >= min_children of them;
+    with fewer, a child may only continue an existing nested track, for at
+    most lone_child frames in a row (one of two openings briefly hidden)
+  - tracks are handed over between the levels when an opening goes from
+    nested to main box and back (handoff, handback), nested tracks move
+    with their parent before matching (child_motion), and main boxes that
+    grow or shrink a lot keep their track (track_cover)
   - main boxes on tracks shorter than min_track_len frames are dropped as
     noise (see Runner.process for chunk edges)
   - the tracker state is JSON, so the browser can send it back with the next
@@ -61,7 +68,9 @@ class Params:
     min_gap: float = 15.0       # darkest sub-centre this much below the next
     child_min: float = 0.03     # min child area, fraction of its parent blob
     child_max: float = 0.7      # max child area, fraction of its parent blob
-    min_children: int = 2       # keep a parent's children only if it has this many
+    min_children: int = 2       # keep a parent's children only if it has this many ...
+    lone_child: int = 5         # ... or, with fewer, a child may continue a nested track
+                                # for this many frames in a row (0 = off)
     open2: int = 0              # opening on the child mask
     # tracking
     track: bool = True
@@ -71,6 +80,8 @@ class Params:
     min_track_len: int = 2      # with tracking: drop main boxes whose track is in fewer frames
     handoff: bool = True        # a nested box that becomes a main box keeps its track
     handoff_cover: float = 0.5  # ... if at least this much of it lies inside the new main box
+    handback: bool = True       # ... and gets it back when it is nested again (same cover)
+    child_motion: bool = True   # nested tracks move with their parent box before matching
     track_cover: float = 0.6    # main boxes: continue a track IoU missed if this much of the
                                 # smaller box lies inside the other (0 = off) ...
     track_max_ratio: float = 3.0  # ... and the areas differ at most this factor
@@ -88,10 +99,13 @@ PARAM_LIMITS = {
     "child_min": (float, 0.0, 1.0),
     "child_max": (float, 0.0, 1.0),
     "min_children": (int, 1, 20),
+    "lone_child": (int, 0, 20),
     "track": (bool, None, None),
     "track_iou": (float, 0.05, 1.0),    # 0 would link boxes that do not overlap at all
     "track_iou2": (float, 0.05, 1.0),
     "handoff": (bool, None, None),
+    "handback": (bool, None, None),
+    "child_motion": (bool, None, None),
     "track_cover": (float, 0.0, 1.0),
     # max_lost and min_track_len together set the look-ahead past each chunk,
     # (min_track_len - 1) * (max_lost + 1) frames: at most 44 with these limits.
@@ -461,17 +475,25 @@ def split_blob(gray, blob, roi, p):
 
 
 def detect(img, roi, mask, p):
-    """{"level1": [box], "level2": [(box, parent_index)]}."""
+    """
+    {"level1": [box], "level2": [(box, parent_index)], "lone": [bool]}.
+    Children of a parent with fewer than min_children of them are only
+    included (marked lone) when lone_child > 0 and tracking is on: they may
+    then continue a nested track, but not start one (see Runner.frame).
+    """
     s1 = detect_level1(img, roi, mask, p)
-    out = {"level1": list(s1["boxes"]), "level2": []}
+    out = {"level1": list(s1["boxes"]), "level2": [], "lone": []}
     if p.levels < 2:
         return out
+    keep_lone = p.track and p.lone_child > 0
     for pi, comp_id in enumerate(s1["kept"]):
         kids = split_blob(s1["gray"], s1["labels"] == comp_id, roi, p)
-        if len(kids) < p.min_children:
+        lone = len(kids) < p.min_children
+        if lone and not keep_lone:
             continue
         for box in kids:
             out["level2"].append((box, pi))
+            out["lone"].append(lone)
     return out
 
 
@@ -545,35 +567,56 @@ class IoUTracker:
     with cover_thr > 0, a second matching pass for boxes that changed size.
     """
 
-    def __init__(self, iou_thr, max_lost, new_id, tracks=None, cover_thr=0.0, max_ratio=3.0):
+    def __init__(self, iou_thr, max_lost, new_id, tracks=None, cover_thr=0.0, max_ratio=3.0,
+                 mark_adopted=True):
         self.iou_thr, self.max_lost, self.new_id = iou_thr, max_lost, new_id
         self.cover_thr, self.max_ratio = cover_thr, max_ratio
-        # id -> {"box": last box, "lost": frames unmatched, "n": frames seen}
+        self.mark_adopted = mark_adopted
+        # id -> {"box": last box, "lost": frames unmatched, "n": frames seen}, and
+        # for nested tracks optionally "pid"/"pbox" (parent track and its box
+        # when last matched) and "lone" (frames in a row continued as lone child)
         self.tracks = tracks if tracks is not None else {}
 
     def reset(self):
         self.tracks = {}
 
-    def update(self, boxes, adopt=None):
+    def update(self, boxes, adopt=None, lone=None, lone_max=0, predicted=None):
         """
         Returns a track ID for each box, in order. adopt(js, boxes), if given,
         may hand boxes that matched no track an existing track from elsewhere:
         it returns {j: (track id, entry)} and the entry is taken over.
+
+        Boxes with lone[j] true may continue a track (by matching or adopt),
+        for at most lone_max frames in a row, but never start one: their ID is
+        None when they continue nothing. predicted, if given, maps track IDs
+        to the box to match against instead of the track's last box.
         """
         ids = list(self.tracks)
-        prev = [self.tracks[t]["box"] for t in ids]
+        predicted = predicted or {}
+        prev = [predicted.get(t, self.tracks[t]["box"]) for t in ids]
         out = [None] * len(boxes)
         matched = set()
+        is_lone = (lambda j: bool(lone[j])) if lone else (lambda j: False)
         for i, j, _ in match(prev, boxes, self.iou_thr):
             t = ids[i]
+            n_lone = self.tracks[t].get("lone", 0) + 1 if is_lone(j) else 0
+            if n_lone > lone_max:
+                continue                # lone too long: the track goes unmatched
             self.tracks[t] = dict(self.tracks[t], box=boxes[j], lost=0, n=self.tracks[t]["n"] + 1)
+            if n_lone or "lone" in self.tracks[t]:
+                self.tracks[t]["lone"] = n_lone
             out[j] = t
             matched.add(t)
         if adopt:
             for j, (t, entry) in adopt([j for j in range(len(boxes)) if out[j] is None],
                                        boxes).items():
-                self.tracks[t] = {"box": boxes[j], "lost": 0, "n": entry["n"] + 1,
-                                  "adopted": 1}
+                if is_lone(j) and lone_max < 1:
+                    continue
+                self.tracks[t] = {"box": boxes[j], "lost": 0, "n": entry["n"] + 1}
+                if self.mark_adopted:
+                    self.tracks[t]["adopted"] = 1
+                if is_lone(j):
+                    self.tracks[t]["lone"] = 1
                 out[j] = t
         if self.cover_thr:
             # Second chance for tracks IoU could not continue because the box
@@ -594,15 +637,24 @@ class IoUTracker:
                 if self.tracks[t]["lost"] > self.max_lost:
                     del self.tracks[t]
         for j, b in enumerate(boxes):
-            if out[j] is None:
+            if out[j] is None and not is_lone(j):
                 out[j] = self.new_id()
                 self.tracks[out[j]] = {"box": b, "lost": 0, "n": 1}
         return out
 
     def dump(self):
-        return {str(t): dict({"box": [int(v) for v in d["box"]], "lost": d["lost"], "n": d["n"]},
-                             **({"adopted": 1} if d.get("adopted") else {}))
-                for t, d in self.tracks.items()}
+        out = {}
+        for t, d in self.tracks.items():
+            e = {"box": [int(v) for v in d["box"]], "lost": d["lost"], "n": d["n"]}
+            if d.get("adopted"):
+                e["adopted"] = 1
+            if d.get("pid") is not None:
+                e["pid"] = int(d["pid"])
+                e["pbox"] = [int(v) for v in d["pbox"]]
+            if d.get("lone"):
+                e["lone"] = int(d["lone"])
+            out[str(t)] = e
+        return out
 
     @staticmethod
     def load_tracks(d):
@@ -614,6 +666,13 @@ class IoUTracker:
             out[int(t)] = {"box": box, "lost": int(x["lost"]), "n": int(x.get("n", 1))}
             if x.get("adopted"):
                 out[int(t)]["adopted"] = 1
+            if x.get("pid") is not None:
+                pbox = tuple(int(v) for v in x["pbox"])
+                if len(pbox) != 4:
+                    raise ValueError("parent box must have 4 values")
+                out[int(t)]["pid"], out[int(t)]["pbox"] = int(x["pid"]), pbox
+            if x.get("lone"):
+                out[int(t)]["lone"] = int(x["lone"])
         return out
 
 
@@ -657,7 +716,8 @@ class Runner:
             t1, t2 = {}, {}
         self.trackers = {1: IoUTracker(params.track_iou, params.max_lost, self._ids, t1,
                                        params.track_cover, params.track_max_ratio),
-                         2: IoUTracker(params.iou2, params.max_lost, self._ids, t2)}
+                         2: IoUTracker(params.iou2, params.max_lost, self._ids, t2,
+                                       mark_adopted=False)}
 
     @staticmethod
     def _compatible(state, params):
@@ -692,9 +752,27 @@ class Runner:
             if self.prev is None or f != self.prev + 1:
                 for t in self.trackers.values():
                     t.reset()                       # never link across a gap
-            id1 = self.trackers[1].update(
-                l1, self._adopt_nested if p.handoff and p.levels > 1 else None)
-            id2 = self.trackers[2].update([b for b, _ in l2]) if p.levels > 1 else []
+            t1, t2 = self.trackers[1], self.trackers[2]
+            # handback candidates: main tracks that were nested once, seen on
+            # the previous frame (taken before update may delete them)
+            was_nested = {t: (e["box"], e["n"]) for t, e in t1.tracks.items()
+                          if e.get("adopted") and e["lost"] == 0}
+            id1 = t1.update(l1, self._adopt_nested if p.handoff and p.levels > 1 else None)
+            if p.levels > 1:
+                boxes2 = [b for b, _ in l2]
+                gone = {t: b for t, b in was_nested.items() if t not in id1}
+                id2 = t2.update(
+                    boxes2, (lambda js, bs: self._handback(js, bs, gone)) if p.handback and gone
+                    else None,
+                    lone=det.get("lone"), lone_max=p.lone_child,
+                    predicted=self._predict_nested(l1, id1) if p.child_motion else None)
+                for (box, pi), bid in zip(l2, id2):
+                    if bid is not None:
+                        t2.tracks[bid]["pid"], t2.tracks[bid]["pbox"] = id1[pi], tuple(l1[pi])
+                keep = [k for k, bid in enumerate(id2) if bid is not None]
+                l2, id2 = [l2[k] for k in keep], [id2[k] for k in keep]
+            else:
+                id2 = []
             prefix = "T"
         else:
             id1 = list(range(1, len(l1) + 1))
@@ -739,6 +817,56 @@ class Runner:
         for j, ts in cover.items():
             if len(ts) == 1 and used[ts[0]] == 1:
                 out[j] = (ts[0], nested.pop(ts[0]))
+        return out
+
+    def _predict_nested(self, l1, id1):
+        """
+        child_motion: where each nested track's box is expected on this frame,
+        moved as much as its parent box moved since the track was last
+        matched (the camera often moves more per frame than a small box is
+        wide, so the boxes themselves would not overlap). Tracks whose parent
+        track is not on this frame are matched as they are.
+        """
+        now = dict(zip(id1, l1))
+        out = {}
+        for t, e in self.trackers[2].tracks.items():
+            nb = now.get(e.get("pid"))
+            if nb is None:
+                continue
+            pb, (x, y, w, h) = e["pbox"], e["box"]
+            dx = (nb[0] + nb[2] / 2) - (pb[0] + pb[2] / 2)
+            dy = (nb[1] + nb[3] / 2) - (pb[1] + pb[3] / 2)
+            out[t] = (x + dx, y + dy, w, h)
+        return out
+
+    def _handback(self, js, boxes, gone):
+        """
+        Handback, the reverse of _adopt_nested: a main box that came from a
+        nested box and is gone on this frame, because it is nested again,
+        gives its track back to a new nested box that lies at least
+        handoff_cover inside its last box. One-to-one pairs only.
+        gone: {track id: (last box, frames seen)} of such main tracks seen on
+        the previous frame.
+        """
+        cover = {}
+        for j in js:
+            x, y, w, h = boxes[j]
+            for t, ((bx, by, bw, bh), _) in gone.items():
+                iw = min(bx + bw, x + w) - max(bx, x)
+                ih = min(by + bh, y + h) - max(by, y)
+                if iw > 0 and ih > 0 and iw * ih >= self.p.handoff_cover * w * h:
+                    cover.setdefault(j, []).append(t)
+        used = {}
+        for ts in cover.values():
+            for t in ts:
+                used[t] = used.get(t, 0) + 1
+        main = self.trackers[1].tracks
+        out = {}
+        for j, ts in cover.items():
+            if len(ts) == 1 and used[ts[0]] == 1:
+                t = ts[0]
+                main.pop(t, None)
+                out[j] = (t, {"n": gone[t][1]})
         return out
 
     def process(self, frame_nrs):

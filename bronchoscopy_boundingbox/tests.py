@@ -328,7 +328,8 @@ class MainBoxOnlyFilterTests(TestCase):
 
 
 class MinChildrenTests(TestCase):
-    """A parent's level-2 children are only kept if there are at least min_children."""
+    """A parent's level-2 children are only kept if there are at least min_children
+    (with fewer, they are passed on marked lone, see LoneChildTests)."""
 
     def _detect(self, n_kids, **params):
         from unittest import mock
@@ -339,13 +340,131 @@ class MinChildrenTests(TestCase):
             return lumen.detect(None, None, None, lumen.Params(levels=2, **params))
 
     def test_single_child_is_dropped(self):
-        self.assertEqual(self._detect(1)["level2"], [])
+        self.assertEqual(self._detect(1, lone_child=0)["level2"], [])
+        self.assertEqual(self._detect(1, track=False)["level2"], [])
+
+    def test_single_child_is_marked_lone(self):
+        d = self._detect(1)
+        self.assertEqual((len(d["level2"]), d["lone"]), (1, [True]))
+        self.assertEqual(self._detect(2)["lone"], [False, False])
 
     def test_two_children_are_kept(self):
         self.assertEqual(len(self._detect(2)["level2"]), 2)
 
     def test_min_children_one_keeps_single_child(self):
         self.assertEqual(len(self._detect(1, min_children=1)["level2"]), 1)
+
+
+class MockedRunnerMixin:
+    """Runs the Runner on given detections instead of images."""
+
+    def _run(self, per_frame, chunks=None, **params):
+        # per_frame: {frame: {"level1": [box], "level2": [(box, parent_index)], "lone": [bool]}}
+        from unittest import mock
+        frames = {f: '/x/%d.mhd' % f for f in per_frame}
+        params = dict(dict(levels=2, track_iou=0.45, track_iou2=0.3, max_lost=1,
+                           min_track_len=1), **params)
+        with mock.patch.object(lumen, 'read_mhd', side_effect=lambda path: path), \
+                mock.patch.object(lumen, 'detect',
+                                  side_effect=lambda img, roi, mask, p: per_frame[int(img[3:-4])]), \
+                mock.patch.object(lumen.os.path, 'isfile', return_value=True), \
+                mock.patch.object(lumen.Runner, '_check_size'):
+            rows, state = [], None
+            for chunk in chunks or [sorted(frames)]:
+                r = lumen.Runner(frames, None, None, lumen.Params(**params), state)
+                rows += r.process(chunk)
+                state = json.loads(json.dumps(r.state()))
+            for x in rows:
+                del x["run_id"]         # random per run, so a single run can be compared
+            return rows
+
+    @staticmethod
+    def ids(rows, frame, level=2):
+        return [x["box_id"] for x in rows if x["frame_nr"] == frame and x["level"] == level]
+
+
+class LoneChildTests(MockedRunnerMixin, TestCase):
+    """A parent's only child (one opening hidden by mucus, or the parent split
+    in two) may continue a nested track for lone_child frames, never start one."""
+
+    P = (0, 0, 200, 200)
+    A, B = (20, 20, 40, 40), (120, 120, 40, 40)
+
+    def _video(self, lone_frames):
+        two = {"level1": [self.P], "level2": [(self.A, 0), (self.B, 0)], "lone": [False, False]}
+        one = {"level1": [self.P], "level2": [(self.A, 0)], "lone": [True]}
+        return dict(enumerate([two, two] + [one] * lone_frames + [two]))
+
+    def test_lone_child_continues_its_track(self):
+        rows = self._run(self._video(2))
+        a = self.ids(rows, 0)[0]
+        self.assertEqual([self.ids(rows, f) for f in (2, 3)], [[a], [a]])
+        self.assertEqual(self.ids(rows, 4)[0], a)
+
+    def test_lone_child_stops_after_the_limit(self):
+        rows = self._run(self._video(4), lone_child=2)
+        a = self.ids(rows, 0)[0]
+        self.assertEqual([self.ids(rows, f) for f in (2, 3, 4, 5)], [[a], [a], [], []])
+
+    def test_lone_child_never_starts_a_track(self):
+        one = {"level1": [self.P], "level2": [(self.A, 0)], "lone": [True]}
+        rows = self._run({0: one, 1: one})
+        self.assertEqual([x["level"] for x in rows], [1, 1])
+
+    def test_limit_holds_across_chunks(self):
+        video = self._video(4)
+        self.assertEqual(self._run(video, chunks=[[0, 1, 2], [3, 4, 5, 6]], lone_child=2),
+                         self._run(video, lone_child=2))
+
+
+class ChildMotionTests(MockedRunnerMixin, TestCase):
+    """Nested tracks move with their parent (the camera may move more per
+    frame than a small box is wide)."""
+
+    def _video(self):
+        def frame(dx):
+            return {"level1": [(100 + dx, 100, 300, 300)],
+                    "level2": [((120 + dx, 150, 50, 80), 0), ((300 + dx, 150, 50, 80), 0)],
+                    "lone": [False, False]}
+        return {0: frame(0), 1: frame(60), 2: frame(120)}   # 60 px per frame, boxes 50 wide
+
+    def test_children_keep_their_tracks(self):
+        rows = self._run(self._video())
+        self.assertEqual(self.ids(rows, 0), self.ids(rows, 2))
+
+    def test_off_gives_new_tracks(self):
+        rows = self._run(self._video(), child_motion=False)
+        self.assertFalse(set(self.ids(rows, 0)) & set(self.ids(rows, 1)))
+
+    def test_same_across_chunks(self):
+        self.assertEqual(self._run(self._video(), chunks=[[0], [1, 2]]), self._run(self._video()))
+
+
+class HandbackTests(MockedRunnerMixin, TestCase):
+    """A nested box that became a main box (handoff) gets its track back when
+    it is nested again."""
+
+    P = (0, 0, 400, 300)
+    A, B = (40, 40, 100, 100), (240, 40, 100, 100)
+
+    def _video(self):
+        nested = {"level1": [self.P], "level2": [(self.A, 0), (self.B, 0)], "lone": [False, False]}
+        split = {"level1": [(30, 30, 120, 120), (230, 30, 120, 120)], "level2": [], "lone": []}
+        return {0: nested, 1: nested, 2: split, 3: nested}
+
+    def test_track_comes_back(self):
+        rows = self._run(self._video())
+        kids = self.ids(rows, 0)
+        self.assertEqual(sorted(self.ids(rows, 2, level=1)), sorted(kids))
+        self.assertEqual(self.ids(rows, 3), kids)
+
+    def test_off_gives_new_tracks(self):
+        rows = self._run(self._video(), handback=False)
+        self.assertFalse(set(self.ids(rows, 0)) & set(self.ids(rows, 3)))
+
+    def test_same_across_chunks(self):
+        self.assertEqual(self._run(self._video(), chunks=[[0, 1, 2], [3]]),
+                         self._run(self._video()))
 
 
 class TrackerStateTests(TestCase):
@@ -412,6 +531,7 @@ class CoverMatchTests(TestCase):
     def test_params_defaults(self):
         p = lumen.Params()
         self.assertEqual((p.track_cover, p.track_max_ratio), (0.6, 3.0))
+        self.assertEqual((p.lone_child, p.child_motion, p.handback), (5, True, True))
 
 
 class BadFrameAfterChunkTests(SyntheticVideoTestCase):
