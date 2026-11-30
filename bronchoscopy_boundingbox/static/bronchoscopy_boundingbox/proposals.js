@@ -19,6 +19,7 @@ var g_proposalsVisible = true;  // Show suggestions switch; hiding never deletes
 var g_overlapHideIou = 0.5;    // hide a suggestion that overlaps an accepted box this much
 var g_trackLetters = {};       // track key -> letter, so a track keeps its letter over frames
 var g_letterCounters = {};     // counter key -> how many letters handed out
+var g_letterParents = {};      // nested track key -> parent_id its letter was given under
 
 // ── settings and requests ────────────────────────────────────────────────────
 
@@ -309,6 +310,25 @@ function suggestedName(r, parentLabels, ownName, frameRows) {
         }
         return labelExistsInFrame(r.frame_nr, parent + ',' + letter);
     };
+    // A track handed back into another parent (handback in lumen.py) keeps
+    // its old letter, which a sibling under the new parent may already have:
+    // then the moved track (not the sibling) gets a new one, so two nested
+    // boxes never share a name.
+    if (trackKey in g_trackLetters && trackKey in g_letterParents &&
+            g_letterParents[trackKey] !== r.parent_id) {
+        var mine = g_trackLetters[trackKey];
+        var rows = frameRows || [];
+        for (var i = 0; i < rows.length; i++) {
+            var s = rows[i];
+            if (s !== r && s.level === 2 && s.parent_id === r.parent_id && s.box_id !== r.box_id &&
+                    g_trackLetters[scope + '|' + s.box_id] === mine) {
+                delete g_trackLetters[trackKey];
+                break;
+            }
+        }
+    }
+    if (!(trackKey in g_trackLetters) || !(trackKey in g_letterParents))
+        g_letterParents[trackKey] = r.parent_id;
     r.letter = letterFor(scope + '|parent|' + r.parent_id, trackKey, taken);
     return parent + ',' + r.letter;
 }
@@ -572,6 +592,9 @@ function acceptProposalAs(p, name, recordUndo) {
     // no redraw per box: the callers redraw once when done
     var box = addBox(p.frame_nr, p.x, p.y, p.x + p.width, p.y + p.height, name, undefined, recordUndo, false, false);
     if (!box) return null;
+    // accepted now: an older hand-adjusted box with this name must not
+    // replace it when copied (copyBoxesToFrame)
+    box.changed = ++g_adjustCounter;
     if (newKeyFrame) g_acceptKeyFrames[p.frame_nr] = true;
     // in memory only; for parentName() and continuing accepted tracks
     // frame_nr: without tracking, IDs only hold within a frame (sameTrack)

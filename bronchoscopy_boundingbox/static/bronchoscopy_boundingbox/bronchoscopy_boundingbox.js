@@ -19,7 +19,11 @@ var g_undoStack = []; // {type: 'add'|'remove', frame_nr, box, index}, {type: 'r
 var g_dragStart = null; // box geometry when a move/resize started, for undo
 var g_hydrationBoxes = []; // Saved boxes from the server, applied once real canvas size is known
 var g_boxClipboard = []; // Boxes saved via copyAllBoxes(), for pasting onto a non-adjacent frame
-var g_adjustCounter = 0;  // box.adjusted = when it was last moved/resized by hand (copyBoxesToFrame)
+// Stamps for copyBoxesToFrame, in memory only: box.adjusted = when the box was
+// last drawn, moved or resized by hand (it may then replace same-named boxes
+// when copied); box.changed = that, or when it was accepted from a suggestion
+// (a box changed later than the copied box was adjusted is kept).
+var g_adjustCounter = 0;
 
 function getCurrentLabel() {
     var input = document.getElementById('boxLabel');
@@ -65,7 +69,10 @@ function finishDrag() {
     if (g_paint) {
         g_paint = false;
         g_annotationHasChanged = true;
-        addBox(g_currentFrameNr, g_BBx, g_BBy, g_BBx2, g_BBy2, getCurrentLabel());
+        var drawn = addBox(g_currentFrameNr, g_BBx, g_BBy, g_BBx2, g_BBy2, getCurrentLabel());
+        // drawn by hand: a copied adjusted box from before must not replace it
+        // (Ctrl+Z removes the box, and the mark with it)
+        if (drawn) drawn.adjusted = drawn.changed = ++g_adjustCounter;
         refreshSuggestionNames();
         redrawSequence();
     }
@@ -680,11 +687,12 @@ function recordDragUndo() {
     // An adjusted box replaces the same-named box when copied to the next or
     // previous frame (copyBoxesToFrame), e.g. where an accepted track jumped
     // to another opening. A box that was never touched does not.
-    var wasAdjusted = b.adjusted;
-    b.adjusted = ++g_adjustCounter;
+    var wasAdjusted = b.adjusted, wasChanged = b.changed;
+    b.adjusted = b.changed = ++g_adjustCounter;
     g_undoStack.push({type: 'custom', undo: function() {
         b.x = s.x; b.y = s.y; b.width = s.width; b.height = s.height;
         b.adjusted = wasAdjusted;
+        b.changed = wasChanged;
     }});
     refreshSuggestionNames();
     redrawSequence();
@@ -733,7 +741,9 @@ function addBox(frame_nr, x, y, x2, y2, label, color, recordUndo, updateDropdown
     if (recordUndo === undefined) recordUndo = true;
     if (updateDropdown === undefined) updateDropdown = true;
     if (redraw === undefined) redraw = true;
-    if (Math.abs(x2 - x) > g_minimumSize && Math.abs(y2 - y) > g_minimumSize) {
+    // >=: resizeBox lets a box shrink to exactly g_minimumSize, and copying
+    // such a box must not drop it
+    if (Math.abs(x2 - x) >= g_minimumSize && Math.abs(y2 - y) >= g_minimumSize) {
         if (labelExistsInFrame(frame_nr, label)) return null;
         if (!color) color = stringToColor(label);
         else if (label && !g_labelColorMap[label]) g_labelColorMap[label] = color;
@@ -848,12 +858,13 @@ function goToCopiedFrame(frameNr) {
 // copyToPrevious/pasteAllBoxes so a future per-box field only needs to be
 // threaded through in one place instead of three.
 // A box with the same name already on the target frame is kept, unless
-// replaceAdjusted is set and the copied box was moved or resized by hand
-// (box.adjusted) more recently than the target box: then the target box takes
-// its position and size and its adjusted mark, so copying on carries the
-// correction through the rest of an accepted series (e.g. where its track
-// jumped to a smaller opening), while a box corrected by hand after that is
-// kept. The whole copy is one Ctrl+Z step.
+// replaceAdjusted is set and the copied box was drawn, moved or resized by
+// hand (box.adjusted) more recently than the target box was changed by hand
+// or accepted from a suggestion (box.changed): then the target box
+// takes its position and size and its adjusted mark, so copying on carries
+// the correction through the rest of an accepted series (e.g. where its track
+// jumped to a smaller opening), while a box drawn or corrected by hand after
+// that is kept. The whole copy is one Ctrl+Z step.
 // Returns {replaced: [names], kept: [names of adjusted boxes kept as newer]}.
 function copyBoxesToFrame(boxes, targetFrameNr, replaceAdjusted) {
     var replaced = [], kept = [], added = [], changed = [];
@@ -862,17 +873,19 @@ function copyBoxesToFrame(boxes, targetFrameNr, replaceAdjusted) {
         var b = boxes[i];
         var old = replaceAdjusted && b.adjusted ? boxWithLabel(targetFrameNr, b.label) : null;
         if (old) {
-            if ((old.adjusted || 0) >= b.adjusted) {
-                if (old.x !== b.x || old.y !== b.y || old.width !== b.width || old.height !== b.height)
+            if ((old.changed || 0) >= b.adjusted) {
+                // equal: both come from the same copy, neither is newer
+                if ((old.changed || 0) > b.adjusted &&
+                        (old.x !== b.x || old.y !== b.y || old.width !== b.width || old.height !== b.height))
                     kept.push(b.label);
                 continue;
             }
             changed.push({box: old, x: old.x, y: old.y, width: old.width, height: old.height,
-                          adjusted: old.adjusted});
+                          adjusted: old.adjusted, changed: old.changed});
             if (old.x !== b.x || old.y !== b.y || old.width !== b.width || old.height !== b.height)
                 replaced.push(b.label);
             old.x = b.x; old.y = b.y; old.width = b.width; old.height = b.height;
-            old.adjusted = b.adjusted;
+            old.adjusted = old.changed = b.adjusted;
             continue;
         }
         var copy = addBox(
@@ -887,7 +900,7 @@ function copyBoxesToFrame(boxes, targetFrameNr, replaceAdjusted) {
         if (copy) {
             added.push(copy);
             if (replaceAdjusted && b.adjusted)
-                copy.adjusted = b.adjusted;
+                copy.adjusted = copy.changed = b.adjusted;
         }
     }
     if (added.length || changed.length) {
@@ -900,6 +913,7 @@ function copyBoxesToFrame(boxes, targetFrameNr, replaceAdjusted) {
             changed.forEach(function(c) {
                 c.box.x = c.x; c.box.y = c.y; c.box.width = c.width; c.box.height = c.height;
                 c.box.adjusted = c.adjusted;
+                c.box.changed = c.changed;
             });
             if (newKeyFrame)            // the copy made it a key frame: undo that too
                 dropKeyFrameIfEmpty(targetFrameNr);

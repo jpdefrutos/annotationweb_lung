@@ -416,9 +416,25 @@ class LoneChildTests(MockedRunnerMixin, TestCase):
         t2 = r.trackers[2]
         t2.tracks = {7: {"box": self.A, "lost": 0, "n": 5, "lone": 2}}
         gone = {9: ((0, 0, 100, 100), 4)}       # a former nested box, now gone as main box
-        ids = t2.update([self.A], lambda js, bs: r._handback(js, bs, gone),
+        ids = t2.update([self.A], lambda js, bs: r._handback(js, bs, gone, [self.P]),
                         lone=[True], lone_max=2)
         self.assertEqual(ids, [None])
+
+    def test_lone_box_with_limit_off_leaves_main_track_alone(self):
+        r = lumen.Runner({}, None, None, lumen.Params(levels=2))
+        r.trackers[1].tracks = {9: {"box": (0, 0, 100, 100), "lost": 1, "n": 4, "adopted": 1}}
+        ids = r.trackers[2].update([self.A], lambda js, bs: r._handback(js, bs, {9: ((0, 0, 100, 100), 4)}, [self.P]),
+                                   lone=[True], lone_max=0)
+        self.assertEqual(ids, [None])
+        self.assertIn(9, r.trackers[1].tracks)
+
+    def test_track_at_limit_goes_to_a_non_lone_box(self):
+        # the lone box overlaps track 7 best, but 7 is at the limit, so the
+        # non-lone box (IoU above track_iou2) continues it
+        t = lumen.IoUTracker(0.3, 1, lumen._IdCounter(100))
+        t.tracks = {7: {"box": (20, 20, 40, 40), "lost": 0, "n": 5, "lone": 2}}
+        ids = t.update([(20, 20, 40, 40), (30, 25, 40, 40)], lone=[True, False], lone_max=2)
+        self.assertEqual(ids, [None, 7])
 
     def test_limit_holds_across_chunks(self):
         video = self._video(4)
@@ -466,6 +482,17 @@ class HandbackTests(MockedRunnerMixin, TestCase):
         kids = self.ids(rows, 0)
         self.assertEqual(sorted(self.ids(rows, 2, level=1)), sorted(kids))
         self.assertEqual(self.ids(rows, 3), kids)
+
+    def test_main_box_not_inside_the_parent_is_not_taken(self):
+        # frame 3: the left main box is gone, but the new parent only covers
+        # 40% of it, so it was missed rather than nested: no handback
+        video = self._video()
+        video[3] = {"level1": [(100, 0, 400, 300)],
+                    "level2": [((100, 40, 50, 100), 0), ((240, 40, 100, 100), 0)],
+                    "lone": [False, False]}
+        rows = self._run(video)
+        left = [x["box_id"] for x in rows if x["frame_nr"] == 2 and x["x"] == 30][0]
+        self.assertNotIn(left, self.ids(rows, 3))
 
     def test_off_gives_new_tracks(self):
         rows = self._run(self._video(), handback=False)

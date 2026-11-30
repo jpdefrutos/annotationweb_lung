@@ -49,8 +49,8 @@ loadBBTask({{ image_sequence.id }});
 
 {% block CopyContentButton %}
 <div id="CopyContentButton">
-    <button type="button" onclick="copyToPrevious()" title="Ctrl+Shift+C. A box you moved or resized replaces the box with the same name there; other boxes with the same name are kept.">Copy to previous frame (Ctrl+Shift+C)</button>
-    <button type="button" onclick="copyToNext()" title="Ctrl+C. A box you moved or resized replaces the box with the same name there; other boxes with the same name are kept.">Copy to next frame (Ctrl+C)</button>
+    <button type="button" onclick="copyToPrevious()" title="Ctrl+Shift+C. A box you drew, moved or resized since the page was loaded replaces the box with the same name there, unless that one was changed by hand more recently; other boxes with the same name are kept.">Copy to previous frame (Ctrl+Shift+C)</button>
+    <button type="button" onclick="copyToNext()" title="Ctrl+C. A box you drew, moved or resized since the page was loaded replaces the box with the same name there, unless that one was changed by hand more recently; other boxes with the same name are kept.">Copy to next frame (Ctrl+C)</button>
     <div id="copyNotice" style="font-size: 0.85em; margin-top: 4px; min-height: 1.2em;"></div>
     <div style="margin-top: 8px;">
         <button type="button" onclick="copyAllBoxes()" title="Ctrl+Shift+A">Copy all boxes (Ctrl+Shift+A)</button>

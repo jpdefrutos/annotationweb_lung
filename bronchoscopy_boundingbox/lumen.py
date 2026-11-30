@@ -12,7 +12,8 @@ matching links boxes over frames. Additions for the web tool:
 
   - nested boxes are kept only when a parent has >= min_children of them;
     with fewer, a child may only continue an existing nested track, for at
-    most lone_child frames in a row (one of two openings briefly hidden)
+    most lone_child frames since it last had a sibling (one of two openings
+    briefly hidden)
   - tracks are handed over between the levels when an opening goes from
     nested to main box and back (handoff, handback), nested tracks move
     with their parent before matching (child_motion), and main boxes that
@@ -70,7 +71,7 @@ class Params:
     child_max: float = 0.7      # max child area, fraction of its parent blob
     min_children: int = 2       # keep a parent's children only if it has this many ...
     lone_child: int = 5         # ... or, with fewer, a child may continue a nested track
-                                # for this many frames in a row (0 = off)
+                                # for this many frames since it last had a sibling (0 = off)
     open2: int = 0              # opening on the child mask
     # tracking
     track: bool = True
@@ -516,11 +517,16 @@ def iou_matrix(a, b):
     return inter / np.maximum(union, 1e-9)
 
 
-def match(a, b, thr):
-    """Hungarian matching on IoU. Returns [(i, j, iou)] with iou >= thr."""
+def match(a, b, thr, forbid=()):
+    """
+    Hungarian matching on IoU. Returns [(i, j, iou)] with iou >= thr.
+    Pairs (i, j) in forbid are never matched.
+    """
     m = iou_matrix(a, b)
     if m.size == 0:
         return []
+    for i, j in forbid:
+        m[i, j] = 0.0
     r, c = linear_sum_assignment(-m)
     return [(i, j, m[i, j]) for i, j in zip(r, c) if m[i, j] >= thr]
 
@@ -577,7 +583,8 @@ class IoUTracker:
         self.mark_adopted = mark_adopted
         # id -> {"box": last box, "lost": frames unmatched, "n": frames seen}, and
         # for nested tracks optionally "pid"/"pbox" (parent track and its box
-        # when last matched) and "lone" (frames in a row continued as lone child)
+        # when last matched) and "lone" (frames continued as lone child since
+        # the track last had a sibling; frames it was lost in do not reset it)
         self.tracks = tracks if tracks is not None else {}
 
     def reset(self):
@@ -590,8 +597,10 @@ class IoUTracker:
         it returns {j: (track id, entry)} and the entry is taken over.
 
         Boxes with lone[j] true may continue a track (by matching or adopt),
-        for at most lone_max frames in a row, but never start one: their ID is
-        None when they continue nothing. predicted, if given, maps track IDs
+        for at most lone_max frames since the track last continued with a
+        non-lone box, but never start one: their ID is None when they continue
+        nothing. A track at that limit is not matched to lone boxes at all, so
+        another box can still continue it. predicted, if given, maps track IDs
         to the box to match against instead of the track's last box.
         """
         ids = list(self.tracks)
@@ -600,24 +609,30 @@ class IoUTracker:
         out = [None] * len(boxes)
         matched = set()
         is_lone = (lambda j: bool(lone[j])) if lone else (lambda j: False)
-        refused = set()     # lone boxes past lone_max: not kept by adopt either
-        for i, j, _ in match(prev, boxes, self.iou_thr):
+        # tracks at the lone limit may not take lone boxes; such a box that
+        # would have continued one is not kept by adopt either
+        forbid = [(i, j) for i, t in enumerate(ids) if self.tracks[t].get("lone", 0) >= lone_max
+                  for j in range(len(boxes)) if is_lone(j)]
+        refused = set()
+        if forbid:
+            iou = iou_matrix(prev, boxes)
+            refused = {j for i, j in forbid if iou[i, j] >= self.iou_thr}
+        for i, j, _ in match(prev, boxes, self.iou_thr, forbid):
             t = ids[i]
             n_lone = self.tracks[t].get("lone", 0) + 1 if is_lone(j) else 0
-            if n_lone > lone_max:
-                refused.add(j)          # lone too long: the track goes unmatched
-                continue
+            refused.discard(j)
             self.tracks[t] = dict(self.tracks[t], box=boxes[j], lost=0, n=self.tracks[t]["n"] + 1)
             if n_lone or "lone" in self.tracks[t]:
                 self.tracks[t]["lone"] = n_lone
             out[j] = t
             matched.add(t)
         if adopt:
+            # adopt may take the track from elsewhere (handback pops it), so
+            # it only gets boxes that may continue a track
             for j, (t, entry) in adopt([j for j in range(len(boxes))
-                                        if out[j] is None and j not in refused],
+                                        if out[j] is None and j not in refused
+                                        and not (is_lone(j) and lone_max < 1)],
                                        boxes).items():
-                if is_lone(j) and lone_max < 1:
-                    continue
                 self.tracks[t] = {"box": boxes[j], "lost": 0, "n": entry["n"] + 1}
                 if self.mark_adopted:
                     self.tracks[t]["adopted"] = 1
@@ -766,10 +781,11 @@ class Runner:
             id1 = t1.update(l1, self._adopt_nested if p.handoff and p.levels > 1 else None)
             if p.levels > 1:
                 boxes2 = [b for b, _ in l2]
+                parents = [l1[pi] for _, pi in l2]
                 gone = {t: b for t, b in was_nested.items() if t not in id1}
                 id2 = t2.update(
-                    boxes2, (lambda js, bs: self._handback(js, bs, gone)) if p.handback and gone
-                    else None,
+                    boxes2, (lambda js, bs: self._handback(js, bs, gone, parents))
+                    if p.handback and gone else None,
                     lone=det.get("lone"), lone_max=p.lone_child,
                     predicted=self._predict_nested(l1, id1) if p.child_motion else None)
                 for (box, pi), bid in zip(l2, id2):
@@ -845,22 +861,26 @@ class Runner:
             out[t] = (x + dx, y + dy, w, h)
         return out
 
-    def _handback(self, js, boxes, gone):
+    def _handback(self, js, boxes, gone, parents):
         """
         Handback, the reverse of _adopt_nested: a main box that came from a
         nested box and is gone on this frame, because it is nested again,
         gives its track back to a new nested box that lies at least
-        handoff_cover inside its last box. One-to-one pairs only.
+        handoff_cover inside its last box. Its last box must also lie at least
+        handoff_cover inside that nested box's parent (it really went inside
+        another opening, not just missed a frame). One-to-one pairs only.
         gone: {track id: (last box, frames seen)} of such main tracks seen on
-        the previous frame.
+        the previous frame; parents[j]: the main box nested box j lies in.
         """
+        def inside(a, b):           # share of box a that lies inside box b
+            iw = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
+            ih = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
+            return iw * ih / float(a[2] * a[3]) if iw > 0 and ih > 0 and a[2] * a[3] > 0 else 0.0
         cover = {}
         for j in js:
-            x, y, w, h = boxes[j]
-            for t, ((bx, by, bw, bh), _) in gone.items():
-                iw = min(bx + bw, x + w) - max(bx, x)
-                ih = min(by + bh, y + h) - max(by, y)
-                if iw > 0 and ih > 0 and iw * ih >= self.p.handoff_cover * w * h:
+            for t, (b, _) in gone.items():
+                if inside(boxes[j], b) >= self.p.handoff_cover and \
+                        inside(b, parents[j]) >= self.p.handoff_cover:
                     cover.setdefault(j, []).append(t)
         used = {}
         for ts in cover.values():
