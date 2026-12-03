@@ -12,8 +12,17 @@
     <a href="{% url 'new_task' %}">Create a new task</a><br>
 </p>
 
-<table>
+<form id="exportTasksForm" method="post" action="{% url 'export_tasks' %}">
+{% csrf_token %}
+<p>
+    <label>Filter tasks <input type="text" id="taskFilter" placeholder="Part of name or type"></label>
+    <button type="submit" id="exportSelectedButton" disabled
+            title="Export every ticked task with the default exporter for its type">Export selected</button>
+    <span id="selectedCount">0 selected</span>
+</p>
+<table id="taskTable">
     <tr>
+        <th><input type="checkbox" id="selectAllTasks" title="Tick all tasks shown"></th>
         <th>Name</th>
         <th>Type</th>
         <th>Images/Videos</th>
@@ -25,7 +34,8 @@
         <th>Delete</th>
     </tr>
     {% for task in tasks %}
-    <tr>
+    <tr class="task-row" data-filter="{{ task.name|lower }} {{ task.type|lower }}">
+        <td align="center"><input type="checkbox" class="task-select" name="task" value="{{ task.id }}"></td>
         <td>{{ task.name }}</td>
         <td align="center">{{ task.type }}</td>
         <td align="center">{{task.total_number_of_images}}</td>
@@ -44,6 +54,51 @@
     </tr>
     {% endfor %}
 </table>
+</form>
+
+<script>
+(function () {
+    var filter = document.getElementById('taskFilter');
+    var selectAll = document.getElementById('selectAllTasks');
+    var button = document.getElementById('exportSelectedButton');
+    var count = document.getElementById('selectedCount');
+    var rows = Array.prototype.slice.call(document.querySelectorAll('#taskTable .task-row'));
+
+    function visibleBoxes() {
+        return rows.filter(function (r) { return r.style.display !== 'none'; })
+                   .map(function (r) { return r.querySelector('.task-select'); });
+    }
+    function update() {
+        var boxes = visibleBoxes();
+        var n = boxes.filter(function (b) { return b.checked; }).length;
+        count.textContent = n + ' selected';
+        button.disabled = n === 0;
+        selectAll.checked = boxes.length > 0 && n === boxes.length;
+    }
+    function applyFilter() {
+        var words = filter.value.toLowerCase().split(/\s+/).filter(Boolean);
+        rows.forEach(function (r) {
+            var text = r.getAttribute('data-filter');
+            var show = words.every(function (w) { return text.indexOf(w) !== -1; });
+            r.style.display = show ? '' : 'none';
+            // Hidden tasks are not exported, even if they were ticked before filtering.
+            r.querySelector('.task-select').disabled = !show;
+        });
+        update();
+    }
+    filter.addEventListener('input', applyFilter);
+    // Enter in the filter field should not submit the export.
+    filter.addEventListener('keydown', function (e) { if (e.key === 'Enter') e.preventDefault(); });
+    selectAll.addEventListener('change', function () {
+        visibleBoxes().forEach(function (b) { b.checked = selectAll.checked; });
+        update();
+    });
+    rows.forEach(function (r) { r.querySelector('.task-select').addEventListener('change', update); });
+    applyFilter();
+    // Going back to this page restores the ticks and filter text after this script has run.
+    window.addEventListener('pageshow', applyFilter);
+})();
+</script>
 
 
 {% endblock %}

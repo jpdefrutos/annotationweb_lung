@@ -1,0 +1,41 @@
+{% extends 'annotationweb/one_column_layout.html' %}
+
+{% block content %}
+    <h2>Export {{ tasks|length }} task{{ tasks|length|pluralize }}</h2>
+
+    <p>Each task is exported with the default exporter for its type, for all its subjects/datasets.
+       Frame images are not copied where the exporter makes that optional.
+       Tasks whose exporter needs settings chosen by hand are skipped; export those on their own.</p>
+    <p>The export runs while this page waits. For many tasks whose exporter copies images (e.g. segmentation
+       or classification), use the command on the server instead, so the export is not cut off by a time limit:
+       <code>python manage.py export_tasks &lt;path&gt; --task &lt;id&gt; ...</code> (see <code>--help</code>).</p>
+
+    <form action="{% url 'export_tasks' %}" method="post">
+        {% csrf_token %}
+        {% for task in tasks %}<input type="hidden" name="task" value="{{ task.id }}">{% endfor %}
+        <table>
+            {{ form.as_table }}
+            {% for choice in exporter_choices %}
+            <tr>
+                <th><label for="exporter_{{ forloop.counter }}">Exporter for {{ choice.label }}
+                    ({{ choice.count }} task{{ choice.count|pluralize }}):</label></th>
+                <td><select id="exporter_{{ forloop.counter }}" name="exporter:{{ choice.type }}">
+                    {% for option in choice.options %}
+                    <option value="{{ option.name }}"{% if option.name == choice.selected %} selected{% endif %}>{{ option.name }}{% if not option.usable %} (export one by one: needs settings){% endif %}</option>
+                    {% endfor %}
+                </select></td>
+            </tr>
+            {% endfor %}
+        </table>
+        <input type="submit" name="run" value="Export" />
+        <a href="{% url 'index' %}">Cancel</a>
+    </form>
+
+    <h3>Selected tasks</h3>
+    <table>
+        <tr><th>Name</th><th>Type</th></tr>
+        {% for task in tasks %}
+        <tr><td>{{ task.name }}</td><td>{{ task.get_type_display }}</td></tr>
+        {% endfor %}
+    </table>
+{% endblock %}

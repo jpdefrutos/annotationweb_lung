@@ -6,6 +6,7 @@ from django.http import HttpResponseRedirect, HttpResponse, Http404
 from django.contrib.admin.views.decorators import staff_member_required
 from django.template.defaulttags import register
 from common.exporter import find_all_exporters
+from common import batch_export
 from common.utility import get_image_as_http_response
 from common.importer import find_all_importers
 from common.search_filters import SearchFilter
@@ -88,6 +89,90 @@ def export_options(request, task_id, exporter_index):
         form = exporter.get_form()
 
     return render(request, 'annotationweb/export_options.html', {'form': form, 'exporter_index': exporter_index, 'task': task})
+
+@staff_member_required
+def export_tasks(request):
+    """Export the tasks ticked on the admin task list, each with the default exporter for its type,
+    or the exporter chosen on this page for types that have several."""
+    if request.method != 'POST':
+        return redirect('index')
+    ids = [value for value in request.POST.getlist('task') if value.isdigit()]
+    tasks = list(Task.objects.filter(pk__in=ids).order_by('name', 'id'))
+    if not tasks:
+        messages.error(request, 'No tasks selected for export')
+        return redirect('index')
+
+    exporters_by_type = {task_type: batch_export.exporters_for(task_type)
+                         for task_type in dict.fromkeys(task.type for task in tasks)}
+    exporter_choices = _exporter_choices(tasks, request.POST, exporters_by_type)
+    if 'run' in request.POST:
+        form = ExportTasksForm(request.POST)
+        if form.is_valid():
+            path = form.cleaned_data['path']
+            request.session['export_tasks_path'] = path
+            try:
+                results = batch_export.export_tasks(
+                    tasks, path, {c['type']: c['selected'] for c in exporter_choices}, exporters_by_type)
+            except ValueError as e:
+                form.add_error(None, str(e))
+            except OSError as e:
+                form.add_error('path', 'Could not create the folder or its summary.csv: %s' % e)
+            else:
+                # Shown on a separate page, so reloading it does not run the export again.
+                request.session['export_tasks_result'] = {
+                    'results': results, 'path': os.path.abspath(os.path.expanduser(path))}
+                return redirect('export_tasks_result')
+    else:
+        form = ExportTasksForm(initial={'path': request.session.get('export_tasks_path', '')})
+
+    return render(request, 'annotationweb/export_tasks.html', {
+        'form': form, 'tasks': tasks, 'exporter_choices': exporter_choices})
+
+
+@staff_member_required
+def export_tasks_result(request):
+    """The result of the latest export of several tasks in this session."""
+    result = request.session.get('export_tasks_result')
+    if not result:
+        return redirect('index')
+    return render(request, 'annotationweb/export_tasks_result.html', {
+        'results': result['results'],
+        'path': result['path'],
+        'failed': sum(r['status'] != 'ok' for r in result['results']),
+    })
+
+
+def _exporter_choices(tasks, post, exporters_by_type):
+    """One entry per selected task type that has several exporters: its exporters, whether each
+    can run on all the selected tasks of the type without a person filling in the form, and the
+    one selected (from the page, else the first usable one)."""
+    choices = []
+    for task_type, exporters in exporters_by_type.items():
+        if len(exporters) < 2:
+            continue
+        type_tasks = [task for task in tasks if task.type == task_type]
+        options = []
+        for exporter_class in exporters:
+            usable = True
+            for task in type_tasks:
+                exporter = exporter_class()
+                exporter.task = task
+                try:
+                    batch_export.default_form_data(exporter.get_form(), '')
+                except batch_export.NothingToExport:
+                    pass  # that task is skipped whichever exporter is used
+                except Exception:
+                    usable = False
+                    break
+            options.append({'name': batch_export.exporter_name(exporter_class), 'usable': usable})
+        names = [o['name'] for o in options]
+        selected = post.get('exporter:' + task_type)
+        if selected not in names:
+            selected = next((o['name'] for o in options if o['usable']), names[0])
+        choices.append({'type': task_type, 'label': type_tasks[0].get_type_display(),
+                        'options': options, 'selected': selected, 'count': len(type_tasks)})
+    return choices
+
 
 def get_available_importers(dataset):
     """

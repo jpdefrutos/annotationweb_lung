@@ -104,3 +104,11 @@ class ImageListForm(forms.Form):
                 widget=forms.SelectMultiple(attrs={'onchange': 'this.form.submit();'})
             )
 
+
+
+class ExportTasksForm(forms.Form):
+    path = forms.CharField(
+        label='Storage path', max_length=1000,
+        help_text='Folder on the server. Each task is exported to its own subfolder, named after the task '
+                  '(plus its id if another task has the same name). summary.csv lists how each task of this '
+                  'export went. Existing files with the same names are overwritten; nothing is deleted.')
