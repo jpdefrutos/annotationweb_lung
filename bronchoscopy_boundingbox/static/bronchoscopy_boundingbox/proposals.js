@@ -20,6 +20,7 @@ var g_overlapHideIou = 0.5;    // hide a suggestion that overlaps an accepted bo
 var g_trackLetters = {};       // track key -> letter, so a track keeps its letter over frames
 var g_letterCounters = {};     // counter key -> how many letters handed out
 var g_letterParents = {};      // nested track key -> parent_id its letter was given under
+var g_renameCounter = 0;       // id of the latest Rename track (proposal.renameId), so its undo finds the suggestions that took the name over
 
 // ── settings and requests ────────────────────────────────────────────────────
 
@@ -165,12 +166,14 @@ function storeProposalChunk(data) {
 // Names already given to tracks, from frames before firstFrame: the name on
 // the latest earlier frame of each (run_id, box_id), taken from unaccepted
 // suggestions that were renamed and from boxes accepted from a suggestion.
-// Returns {"<run_id>|<box_id>": name}.
+// Returns {"<run_id>|<box_id>": {name, renameId}}; renameId is the Rename track
+// that gave a suggestion its name, so undoing it also reverts the suggestions
+// that took the name over from it after the rename.
 function earlierTrackNames(firstFrame) {
-    var best = {};   // key -> {frame, name}
-    function consider(src, frame, name) {
+    var best = {};   // key -> {frame, name, renameId}
+    function consider(src, frame, name, renameId) {
         var key = src.run_id + '|' + src.box_id;
-        if (!best[key] || frame > best[key].frame) best[key] = { frame: frame, name: name };
+        if (!best[key] || frame > best[key].frame) best[key] = { frame: frame, name: name, renameId: renameId };
     }
     for (var f in g_proposals) {
         var fn = parseInt(f, 10);
@@ -178,7 +181,7 @@ function earlierTrackNames(firstFrame) {
         var list = g_proposals[f];
         for (var i = 0; i < list.length; i++)
             if (list[i].tracked && list[i].label !== list[i].placeholder)
-                consider(list[i], fn, list[i].label);
+                consider(list[i], fn, list[i].label, list[i].renameId);
     }
     for (var g in g_boxes) {
         var gn = parseInt(g, 10);
@@ -188,8 +191,15 @@ function earlierTrackNames(firstFrame) {
             if (boxes[j].src && boxes[j].src.tracked) consider(boxes[j].src, gn, boxes[j].label);
     }
     var names = {};
-    for (var key in best) names[key] = best[key].name;
+    for (var key in best) names[key] = { name: best[key].name, renameId: best[key].renameId };
     return names;
+}
+
+// Calls fn on every loaded suggestion, shown or hidden under a box.
+function forEachProposal(fn) {
+    [g_proposals, g_coveredProposals].forEach(function(byFrame) {
+        for (var f in byFrame) byFrame[f].forEach(fn);
+    });
 }
 
 function iou(a, b) {
@@ -411,7 +421,10 @@ function storeProposals(rows, firstFrame, lastFrame) {
         r.placeholder = suggestedName(r, parentLabels, false, byFrame[r.frame_nr]);
         r.label = r.placeholder;
         var key = r.run_id + '|' + r.box_id;
-        if (tracked && key in names) r.label = names[key];
+        if (tracked && key in names) {
+            r.label = names[key].name;
+            if (names[key].renameId) r.renameId = names[key].renameId;
+        }
         r.load = g_proposalLoad;
         var cover = coveredByBox(r);
         if (r.level === 1) {
@@ -684,11 +697,28 @@ function renameSelectedTrack() {
     var list = trackProposals(p, trackScopeFrame());
     if (list.length === 0) return;
     var oldLabels = list.map(function(q) { return q.label; });
-    for (var i = 0; i < list.length; i++)
+    var oldRenameIds = list.map(function(q) { return q.renameId; });
+    var renameId = ++g_renameCounter;
+    for (var i = 0; i < list.length; i++) {
         list[i].label = name;
+        list[i].renameId = renameId;
+    }
     g_undoStack.push({type: 'custom', boxes: false, undo: function() {
-        for (var j = 0; j < list.length; j++)
+        for (var j = 0; j < list.length; j++) {
             list[j].label = oldLabels[j];
+            list[j].renameId = oldRenameIds[j];
+        }
+        // Suggestions loaded after the rename (later chunks) took the new name
+        // over from the renamed ones (earlierTrackNames). They get what they
+        // would have got without the rename: the old name of the last renamed
+        // suggestion, or their own suggested name if that one had none.
+        var last = list.length - 1;
+        var inherited = oldLabels[last] !== list[last].placeholder;
+        forEachProposal(function(q) {
+            if (q.renameId !== renameId) return;
+            q.label = inherited ? oldLabels[last] : q.placeholder;
+            q.renameId = inherited ? oldRenameIds[last] : undefined;
+        });
         refreshChildNames();
         if (g_selectedProposal) selectProposal(g_selectedProposal);
         showProposalNotice('Undid Rename track.');
