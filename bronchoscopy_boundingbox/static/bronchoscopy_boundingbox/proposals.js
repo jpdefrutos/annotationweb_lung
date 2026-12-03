@@ -64,7 +64,7 @@ function setProposalStatus(text, isError) {
 var g_proposalChunk = 25;       // frames per request; the page sets settings.LUMEN_CHUNK_FRAMES
 var g_proposalLoad = 0;         // id of the current load; older responses are ignored
 var g_proposalXhr = null;       // the request in flight, cancelled when a new load starts
-var g_proposalsLoading = false; // Save waits until the load is done (see setProposalsLoading)
+var g_proposalsLoading = false; // a load is running (see saveBlockedByLoading)
 // Sent with each request as "<page id>-<load nr>", so the server can stop
 // computing a chunk of an older load of this page.
 var g_proposalPageId = (function() {
@@ -73,16 +73,45 @@ var g_proposalPageId = (function() {
     return Array.prototype.map.call(a, function(b) { return ('0' + b.toString(16)).slice(-2); }).join('');
 })();
 
-// While suggestions load, Save (and Reject) wait: an accepted track only goes on
-// being accepted in chunks that arrive in this page (autoAcceptContinuedTracks),
-// so saving midway would lose that, and boxes accepted after the save was sent
-// would not be saved.
-var SAVE_WAIT_TITLE = 'Wait until the box suggestions have loaded (see the status line under Box suggestions)';
+// While suggestions load, a track accepted with Accept track goes on being
+// accepted in the chunks that arrive (autoAcceptContinuedTracks). Saving then
+// would lose that continuation, and boxes accepted after the save was sent
+// would not be saved, so Save (and Reject) wait until the load is done - but
+// only then: without such a track (e.g. suggestions not used) saving works.
+var SAVE_WAIT_TITLE = 'Wait until the box suggestions have loaded: a track you accepted is still being ' +
+    'continued on the new frames (see the status line under Box suggestions)';
+
 function setProposalsLoading(loading) {
     g_proposalsLoading = loading;
+    updateSaveBlocked();
+}
+
+// Same condition as autoAcceptContinuedTracks: a box accepted with Accept track
+// from a tracked suggestion of the current load.
+function hasContinuingAcceptedTrack() {
+    for (var f in g_boxes) {
+        var boxes = g_boxes[f];
+        for (var i = 0; i < boxes.length; i++) {
+            var src = boxes[i].src;
+            if (src && src.tracked && src.load === g_proposalLoad &&
+                    boxes[i].acceptGroup && boxes[i].acceptGroup.track)
+                return true;
+        }
+    }
+    return false;
+}
+
+function saveBlockedByLoading() {
+    return g_proposalsLoading && hasContinuingAcceptedTrack();
+}
+
+// Called when loading starts or ends and on every redraw (accepting or undoing
+// a track redraws), so the buttons follow the current state.
+function updateSaveBlocked() {
+    var blocked = saveBlockedByLoading();
     $('#saveButton, #rejectButton').each(function() {
         var b = $(this);
-        if (loading) {
+        if (blocked) {
             if (b.data('titleBeforeLoad') === undefined) b.data('titleBeforeLoad', b.attr('title') || '');
             b.prop('disabled', true).attr('title', SAVE_WAIT_TITLE);
         } else if (b.data('titleBeforeLoad') !== undefined) {
@@ -90,11 +119,6 @@ function setProposalsLoading(loading) {
         }
     });
 }
-
-// Pressing Reload suggestions without changing a setting computes everything
-// again instead of using the server's stored results (e.g. after a frame that
-// could not be read has been fixed).
-var g_lastProposalParams = null;
 
 function loadAllProposals(fromButton) {
     if (g_imageSequenceID === null) return;
@@ -976,6 +1000,7 @@ function hoverText(p) {
 // Suggestions are dashed (orange = level 1, cyan = level 2); the selected one is
 // thicker. Called from redraw() before the accepted boxes, which are solid.
 function drawProposals() {
+    if (g_proposalsLoading) updateSaveBlocked();
     if (!g_proposalsVisible) return;
     var list = g_proposals[g_currentFrameNr];
     if (!list) return;

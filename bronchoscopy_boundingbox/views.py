@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import time
 from django.conf import settings
 from django.contrib.staticfiles import finders
@@ -123,43 +124,45 @@ def _chunk_frames():
     return max(1, min(n, MAX_PROPOSAL_FRAMES))
 
 
-# A page sends a load token "<page id>-<load nr>" with each request. The latest
-# token of each page is kept in a small file, so a request of an older load
-# (Reload suggestions was pressed again) stops computing between frames
-# instead of running to the end for a result nobody will use.
+# A page sends a load token "<page id>-<load nr>" with each request, the load
+# number counting up with each Reload suggestions. Each request leaves an empty
+# marker file loads/<page id>/<load nr>, and a request stops computing (between
+# frames) once a marker with a higher number exists for its page: its result
+# would be thrown away. Only higher numbers count, so a request of an older
+# load that arrives late can never stop a newer one, and no locking is needed.
 LOAD_TOKEN_RE = re.compile(r'^([0-9a-f]{8,32})-([0-9]{1,9})$')
 LOAD_MARKER_MAX_AGE = 24 * 3600
 
 
-def _load_marker_path(page_id):
+def _load_dir(page_id):
     return os.path.join(_lumen_cache_dir(), 'loads', page_id)
 
 
-def _set_current_load(page_id, token):
-    """Marks token as the page's current load. False if that could not be written."""
-    path = _load_marker_path(page_id)
-    tmp = '%s.%s.tmp' % (path, secrets.token_hex(4))
+def _start_load(page_id, nr):
+    """Leaves the marker of load nr of the page. False if it could not be written."""
+    folder = _load_dir(page_id)
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(tmp, 'w') as f:
-            f.write(token)
-        os.replace(tmp, path)       # atomic: a reader never sees half a token
-        return True
+        os.makedirs(folder, exist_ok=True)
+        open(os.path.join(folder, str(nr)), 'a').close()
+        names = os.listdir(folder)
     except OSError:
-        logger.warning('Could not write the load marker %s', path, exc_info=True)
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        logger.warning('Could not write the load marker in %s', folder, exc_info=True)
         return False
+    for name in names:          # older loads' markers are not needed any more
+        if name.isdigit() and int(name) < nr:
+            try:
+                os.remove(os.path.join(folder, name))
+            except OSError:
+                pass
+    return True
 
 
-def _is_current_load(page_id, token):
+def _newer_load_started(page_id, nr):
     try:
-        with open(_load_marker_path(page_id)) as f:
-            return f.read() == token
+        names = os.listdir(_load_dir(page_id))
     except OSError:
-        return True                 # marker gone (e.g. pruned): keep computing
+        return False                # folder gone (e.g. pruned): keep computing
+    return any(name.isdigit() and int(name) > nr for name in names)
 
 
 def _lumen_cache_dir():
@@ -244,12 +247,18 @@ def _prune_cache():
     # (and temporary files a killed process may have left)
     paths = [os.path.join(root, d) for d in entries if d.endswith(('_scope.npz', '.tmp.npz'))]
     try:
-        for n in os.listdir(os.path.join(root, 'loads')):
-            path = os.path.join(root, 'loads', n)
-            if now - os.stat(path).st_mtime > LOAD_MARKER_MAX_AGE:
-                os.remove(path)
+        loads = [os.path.join(root, 'loads', n) for n in os.listdir(os.path.join(root, 'loads'))]
     except OSError:
-        pass
+        loads = []
+    for path in loads:              # one folder per page; adding a marker updates its time
+        try:
+            if now - os.stat(path).st_mtime > LOAD_MARKER_MAX_AGE:
+                if os.path.isdir(path):
+                    shutil.rmtree(path)
+                else:
+                    os.remove(path)
+        except OSError:
+            pass
     for d in entries:
         if d.endswith('_rows'):
             try:
@@ -315,9 +324,9 @@ def propose_boxes(request):
     except (KeyError, ValueError, TypeError, lumen.LumenError) as e:
         return JsonResponse({'success': False, 'message': 'Invalid request: %s' % e}, status=400)
     should_stop = None
-    if load and _set_current_load(load.group(1), load.group(0)):
-        page_id, token = load.group(1), load.group(0)
-        should_stop = lambda: not _is_current_load(page_id, token)
+    if load and _start_load(load.group(1), int(load.group(2))):
+        page_id, nr = load.group(1), int(load.group(2))
+        should_stop = lambda: _newer_load_started(page_id, nr)
 
     try:
         frames = lumen.sequence_frames(sequence)
