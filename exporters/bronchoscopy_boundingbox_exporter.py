@@ -16,6 +16,9 @@ class BronchoscopyBoundingBoxExporterForm(forms.Form):
     path = forms.CharField(label='Storage path', max_length=1000)
     delete_existing_data = forms.BooleanField(
         label='Delete any existing data at storage path', initial=False, required=False)
+    copy_images = forms.BooleanField(
+        label='Copy the annotated frame images', initial=False, required=False,
+        help_text='Not needed when the original images are available: the CSV gives the sequence and frame number.')
 
     def __init__(self, task, data=None):
         super().__init__(data)
@@ -71,6 +74,8 @@ class BronchoscopyBoundingBoxExporter(Exporter):
                             label_colors.get(box.label, ''),
                         ])
 
+                    if not form.cleaned_data.get('copy_images'):
+                        continue
                     # Copy the annotated frame image
                     filename = image_sequence.format.replace('#', str(frame.frame_nr))
                     target_name = os.path.basename(image_sequence.format).replace('#', str(frame.frame_nr))

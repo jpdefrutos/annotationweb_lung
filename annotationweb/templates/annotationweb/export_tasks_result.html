@@ -1,0 +1,25 @@
+{% extends 'annotationweb/one_column_layout.html' %}
+
+{% block content %}
+    <h2>Export finished</h2>
+
+    <p>Exported {{ results|length }} task{{ results|length|pluralize }} to <code>{{ path }}</code>.
+       {% if failed %}<strong style="color: #b00020;">{{ failed }} not exported, see below.</strong>{% else %}All OK.{% endif %}
+       The same list is saved as <code>summary.csv</code> in that folder.</p>
+
+    <table>
+        <tr><th>Task</th><th>Type</th><th>Folder</th><th>Status</th><th>Message</th><th>Seconds</th></tr>
+        {% for r in results %}
+        <tr>
+            <td>{{ r.task_name }}</td>
+            <td>{{ r.task_type }}</td>
+            <td>{{ r.folder }}</td>
+            <td{% if r.status != 'ok' %} style="color: #b00020; font-weight: bold;"{% endif %}>{{ r.status }}</td>
+            <td>{{ r.message }}</td>
+            <td align="right">{{ r.seconds }}</td>
+        </tr>
+        {% endfor %}
+    </table>
+
+    <p><a href="{% url 'index' %}">Back to tasks</a></p>
+{% endblock %}
