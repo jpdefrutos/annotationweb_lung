@@ -40,6 +40,8 @@ g_hydrationBoxes = [
 {% endfor %}
 ];
 
+g_proposalChunk = {{ lumen_chunk_frames }};
+
 {% if image_sequence %}
 g_imageSequenceID = {{ image_sequence.id }};
 loadBBTask({{ image_sequence.id }});

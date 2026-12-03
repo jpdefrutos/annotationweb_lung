@@ -52,6 +52,11 @@ class LumenError(Exception):
     pass
 
 
+class Cancelled(Exception):
+    """A newer load of the same page replaced this one (see Runner.process should_stop).
+    Not a LumenError, so it is not taken for an unreadable frame."""
+
+
 # ── parameters ────────────────────────────────────────────────────────────────
 
 @dataclass
@@ -895,7 +900,7 @@ class Runner:
                 out[j] = (t, {"n": gone[t][1]})
         return out
 
-    def process(self, frame_nrs):
+    def process(self, frame_nrs, should_stop=None):
         """
         Rows for consecutive frames. With tracking and min_track_len > 1, main
         (level-1) boxes whose track appears in fewer than min_track_len frames
@@ -910,6 +915,10 @@ class Runner:
         not returned and the saved state is the one after the chunk, so the
         next chunk (starting at the next frame) gives exactly the same result
         as one long run. Frames seen in earlier chunks count via the state.
+
+        should_stop: optional function, called before each frame; when it returns
+        True, Cancelled is raised (the browser has started a newer load, so the
+        result would be thrown away).
         """
         frame_nrs = list(frame_nrs)
         p = self.p
@@ -929,8 +938,13 @@ class Runner:
         # (the browser loads the whole video chunk by chunk, and one bad frame
         # would stop it). The tracks start again after it (frame() never links
         # across a gap).
+        def check():
+            if should_stop is not None and should_stop():
+                raise Cancelled('Replaced by a newer load')
+
         rows = []
         for f in frame_nrs:
+            check()
             try:
                 rows += self.frame(f)
             except LumenError as e:
@@ -946,6 +960,7 @@ class Runner:
             f += 1
             if f not in self.frames:
                 break                     # end of the video
+            check()
             try:
                 ahead += self.frame(f)
             except LumenError:

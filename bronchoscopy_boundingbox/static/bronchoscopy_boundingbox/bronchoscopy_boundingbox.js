@@ -1045,6 +1045,14 @@ function boxSaveFields(key, value) {
 }
 
 function sendDataForSave() {
+    // Also reached from the "Save and go to next/previous" dialog, so not only
+    // the (disabled) Save button: see setProposalsLoading in proposals.js.
+    if (typeof g_proposalsLoading !== 'undefined' && g_proposalsLoading) {
+        g_returnURL = '';       // a later Save stays on this video
+        return $.Deferred().resolve({success: 'false', message:
+            'Wait until the box suggestions have loaded, then save. While they load, ' +
+            'tracks you accepted are still being continued on the new frames.'}).promise();
+    }
     return $.ajax({
         type: 'POST',
         url: '/bronchoscopy-bounding-box/save/',

@@ -61,8 +61,35 @@ function setProposalStatus(text, isError) {
 // over the whole video. They appear as each chunk arrives. The server keeps
 // the results, so opening the video again is fast. A new load (Reload
 // suggestions) replaces the unaccepted suggestions and stops an older load.
-var PROPOSAL_CHUNK = 100;
+var g_proposalChunk = 25;       // frames per request; the page sets settings.LUMEN_CHUNK_FRAMES
 var g_proposalLoad = 0;         // id of the current load; older responses are ignored
+var g_proposalXhr = null;       // the request in flight, cancelled when a new load starts
+var g_proposalsLoading = false; // Save waits until the load is done (see setProposalsLoading)
+// Sent with each request as "<page id>-<load nr>", so the server can stop
+// computing a chunk of an older load of this page.
+var g_proposalPageId = (function() {
+    var a = new Uint8Array(8);
+    (window.crypto || window.msCrypto).getRandomValues(a);
+    return Array.prototype.map.call(a, function(b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+})();
+
+// While suggestions load, Save (and Reject) wait: an accepted track only goes on
+// being accepted in chunks that arrive in this page (autoAcceptContinuedTracks),
+// so saving midway would lose that, and boxes accepted after the save was sent
+// would not be saved.
+var SAVE_WAIT_TITLE = 'Wait until the box suggestions have loaded (see the status line under Box suggestions)';
+function setProposalsLoading(loading) {
+    g_proposalsLoading = loading;
+    $('#saveButton, #rejectButton').each(function() {
+        var b = $(this);
+        if (loading) {
+            if (b.data('titleBeforeLoad') === undefined) b.data('titleBeforeLoad', b.attr('title') || '');
+            b.prop('disabled', true).attr('title', SAVE_WAIT_TITLE);
+        } else if (b.data('titleBeforeLoad') !== undefined) {
+            b.prop('disabled', false).attr('title', b.data('titleBeforeLoad')).removeData('titleBeforeLoad');
+        }
+    });
+}
 
 // Pressing Reload suggestions without changing a setting computes everything
 // again instead of using the server's stored results (e.g. after a frame that
@@ -72,6 +99,9 @@ var g_lastProposalParams = null;
 function loadAllProposals(fromButton) {
     if (g_imageSequenceID === null) return;
     var load = ++g_proposalLoad;
+    if (g_proposalXhr) g_proposalXhr.abort();   // shows as "(canceled)"; its callbacks see an old load
+    g_proposalXhr = null;
+    setProposalsLoading(true);
     var first = g_startFrame, last = g_startFrame + g_sequenceLength;
     var totals = {rows: 0, auto: 0, autoTracks: 0, dropped: 0, hidden: 0, skipped: []};
     g_proposals = {};
@@ -85,12 +115,12 @@ function loadAllProposals(fromButton) {
 
     function step(start) {
         if (load !== g_proposalLoad) return;
-        var count = Math.min(PROPOSAL_CHUNK, last - start + 1);
+        var count = Math.min(g_proposalChunk, last - start + 1);
         setProposalStatus('Finding suggestions for the whole video: frames ' + first + '–' +
             (start - 1) + ' of ' + first + '–' + last + ' done (' +
             Math.round(100 * (start - first) / (last - first + 1)) + '%)…' +
             (start === first ? ' The first time a video is opened this takes a few minutes.' : ''));
-        $.ajax({
+        g_proposalXhr = $.ajax({
             type: 'POST',
             url: '/bronchoscopy-bounding-box/propose/',
             data: {
@@ -101,6 +131,7 @@ function loadAllProposals(fromButton) {
                 params: params,
                 state: g_proposalState ? JSON.stringify(g_proposalState) : '',
                 refresh: refresh ? 1 : '',
+                load: g_proposalPageId + '-' + load,
             },
             dataType: 'json'
         }).done(function(data) {
@@ -127,10 +158,14 @@ function loadAllProposals(fromButton) {
     }
 
     function loadFailed(msg) {
+        g_proposalXhr = null;
+        setProposalsLoading(false);
         setProposalStatus(msg + ' Press Reload suggestions to try again.', true);
     }
 
     function loadDone() {
+        g_proposalXhr = null;
+        setProposalsLoading(false);
         setProposalStatus(totals.rows + ' suggestion' + (totals.rows === 1 ? '' : 's') +
             ' in frames ' + first + '–' + last + '.' +
             (totals.auto ? ' ' + totals.auto + ' box(es) continuing accepted tracks were accepted automatically.' : '') +

@@ -801,3 +801,89 @@ class FailedCacheWriteTests(SyntheticVideoTestCase):
         self.assertTrue(self._propose(0, 2).json().get('cached'))
         with mock.patch.object(views, '_lumen_code_hash', 'other-code'):
             self.assertNotIn('cached', self._propose(0, 2).json())
+
+
+class ChunkSizeTests(TestCase):
+    def test_setting_and_limits(self):
+        from bronchoscopy_boundingbox import views
+        self.assertEqual(views._chunk_frames(), views.DEFAULT_CHUNK_FRAMES)
+        with override_settings(LUMEN_CHUNK_FRAMES=40):
+            self.assertEqual(views._chunk_frames(), 40)
+        with override_settings(LUMEN_CHUNK_FRAMES=0):
+            self.assertEqual(views._chunk_frames(), 1)
+        with override_settings(LUMEN_CHUNK_FRAMES=100000):
+            self.assertEqual(views._chunk_frames(), views.MAX_PROPOSAL_FRAMES)
+        with override_settings(LUMEN_CHUNK_FRAMES='x'):
+            self.assertEqual(views._chunk_frames(), views.DEFAULT_CHUNK_FRAMES)
+
+
+class CancelTests(MockedRunnerMixin, SyntheticVideoTestCase):
+    """A request of an older load of the same page stops computing (Reload suggestions pressed again)."""
+
+    def test_runner_stops_when_asked(self):
+        frames = {f: '/x/%d.mhd' % f for f in range(5)}
+        calls = []
+
+        def should_stop():
+            calls.append(1)
+            return len(calls) > 2           # stop before the third frame
+        with mock.patch.object(lumen, 'read_mhd', side_effect=lambda path: path), \
+                mock.patch.object(lumen, 'detect', return_value={'level1': [], 'level2': [], 'lone': []}), \
+                mock.patch.object(lumen.os.path, 'isfile', return_value=True), \
+                mock.patch.object(lumen.Runner, '_check_size'):
+            runner = lumen.Runner(frames, None, None, lumen.Params(), None)
+            with self.assertRaises(lumen.Cancelled):
+                runner.process(range(5), should_stop)
+            self.assertEqual(len(calls), 3)
+            # never stopping: the same result as without the check
+            r1 = lumen.Runner(frames, None, None, lumen.Params(), None).process(range(5), lambda: False)
+            r2 = lumen.Runner(frames, None, None, lumen.Params(), None).process(range(5))
+            self.assertEqual(len(r1), len(r2))
+
+    def test_newer_load_of_the_page_cancels_the_request(self):
+        from bronchoscopy_boundingbox import views
+        real = lumen.Runner.process
+
+        def newer_load_starts(runner, frame_nrs, should_stop=None):
+            self.assertIsNotNone(should_stop)
+            self.assertFalse(should_stop())
+            views._set_current_load('abcdef0123', 'abcdef0123-2')   # Reload pressed meanwhile
+            self.assertTrue(should_stop())
+            return real(runner, frame_nrs, should_stop)
+        with mock.patch.object(lumen.Runner, 'process', newer_load_starts):
+            r = self._propose(0, 3, load='abcdef0123-1')
+        self.assertEqual(r.status_code, 409, r.content)
+        self.assertTrue(r.json()['cancelled'])
+        # nothing was cached for the cancelled request
+        self.assertNotIn('cached', self._propose(0, 3, load='abcdef0123-3').json())
+
+    def test_other_pages_and_the_current_load_are_not_cancelled(self):
+        from bronchoscopy_boundingbox import views
+        views._set_current_load('1111111111', '1111111111-1')
+        r = self._propose(0, 3, load='abcdef0123-1')
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertTrue(views._is_current_load('1111111111', '1111111111-1'))
+        self.assertTrue(views._is_current_load('abcdef0123', 'abcdef0123-1'))
+        # a malformed token is ignored (no stop check), not an error
+        self.assertEqual(self._propose(0, 3, load='../etc-1').status_code, 200)
+        self.assertFalse(os.path.exists(os.path.join(self.cache_dir, 'etc')))
+
+    def test_old_markers_are_pruned(self):
+        from bronchoscopy_boundingbox import views
+        views._set_current_load('2222222222', '2222222222-1')
+        path = views._load_marker_path('2222222222')
+        old = time.time() - views.LOAD_MARKER_MAX_AGE - 10
+        os.utime(path, (old, old))
+        with mock.patch.object(views, '_last_prune', 0):
+            views._prune_cache()
+        self.assertFalse(os.path.exists(path))
+
+
+class ProcessImageChunkTests(SyntheticVideoTestCase):
+    def test_page_gets_the_chunk_size(self):
+        self.task.user_frame_selection = True       # no key frames needed to open the video
+        self.task.show_entire_sequence = True
+        self.task.save()
+        with override_settings(LUMEN_CHUNK_FRAMES=17):
+            r = self.client.get('/bronchoscopy-bounding-box/process/%d/%d/' % (self.task.pk, self.sequence.pk))
+        self.assertContains(r, 'g_proposalChunk = 17;')

@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import time
 from django.conf import settings
@@ -61,6 +62,7 @@ def process_image(request, task_id, image_id):
             ).select_related('image', 'label'):
                 frame_labels[sl.image.frame_nr] = sl.label.name
         context['frame_labels_json'] = json.dumps(frame_labels)
+        context['lumen_chunk_frames'] = _chunk_frames()
 
         return render(request, 'bronchoscopy_boundingbox/process_image.html', context)
     except NoMoreImages:
@@ -106,6 +108,58 @@ def save_boxes(request):
 # Max frames per suggestion request; reading the .mhd frames dominates the
 # time (~0.1 s per 1920x1080 frame), so this keeps a request well under a minute.
 MAX_PROPOSAL_FRAMES = 300
+
+# Frames per request the page asks for (settings.LUMEN_CHUNK_FRAMES). A request
+# blocks a server worker while it computes: 25 frames of 1920x1080 take about
+# 3-4 s, well under the usual 30 s worker/proxy timeouts (Gunicorn's default).
+DEFAULT_CHUNK_FRAMES = 25
+
+
+def _chunk_frames():
+    try:
+        n = int(getattr(settings, 'LUMEN_CHUNK_FRAMES', DEFAULT_CHUNK_FRAMES))
+    except (TypeError, ValueError):
+        n = DEFAULT_CHUNK_FRAMES
+    return max(1, min(n, MAX_PROPOSAL_FRAMES))
+
+
+# A page sends a load token "<page id>-<load nr>" with each request. The latest
+# token of each page is kept in a small file, so a request of an older load
+# (Reload suggestions was pressed again) stops computing between frames
+# instead of running to the end for a result nobody will use.
+LOAD_TOKEN_RE = re.compile(r'^([0-9a-f]{8,32})-([0-9]{1,9})$')
+LOAD_MARKER_MAX_AGE = 24 * 3600
+
+
+def _load_marker_path(page_id):
+    return os.path.join(_lumen_cache_dir(), 'loads', page_id)
+
+
+def _set_current_load(page_id, token):
+    """Marks token as the page's current load. False if that could not be written."""
+    path = _load_marker_path(page_id)
+    tmp = '%s.%s.tmp' % (path, secrets.token_hex(4))
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, 'w') as f:
+            f.write(token)
+        os.replace(tmp, path)       # atomic: a reader never sees half a token
+        return True
+    except OSError:
+        logger.warning('Could not write the load marker %s', path, exc_info=True)
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def _is_current_load(page_id, token):
+    try:
+        with open(_load_marker_path(page_id)) as f:
+            return f.read() == token
+    except OSError:
+        return True                 # marker gone (e.g. pruned): keep computing
 
 
 def _lumen_cache_dir():
@@ -189,6 +243,13 @@ def _prune_cache():
     # written whenever a video's frames change)
     # (and temporary files a killed process may have left)
     paths = [os.path.join(root, d) for d in entries if d.endswith(('_scope.npz', '.tmp.npz'))]
+    try:
+        for n in os.listdir(os.path.join(root, 'loads')):
+            path = os.path.join(root, 'loads', n)
+            if now - os.stat(path).st_mtime > LOAD_MARKER_MAX_AGE:
+                os.remove(path)
+    except OSError:
+        pass
     for d in entries:
         if d.endswith('_rows'):
             try:
@@ -225,7 +286,9 @@ def propose_boxes(request):
     Lumen box proposals for frames [start, start+count) of an image sequence.
 
     POST: task_id, image_sequence_id, start, count, params (JSON object),
-    state (JSON object from the previous response, or empty). Returns
+    state (JSON object from the previous response, or empty), optional load
+    ("<page id>-<load nr>": a request whose page has started a newer load
+    stops and returns 409 with cancelled: true). Returns
     {success, rows, state, frames: [first, last]}. When the params are
     unchanged and start follows the previous chunk, the tracks continue.
     Nothing is saved: proposals only become boxes when the annotator accepts
@@ -248,8 +311,13 @@ def propose_boxes(request):
         count = int(request.POST.get('count', 30))
         params = lumen.params_from_dict(json.loads(request.POST.get('params') or '{}'))
         state = json.loads(request.POST.get('state') or 'null')
+        load = LOAD_TOKEN_RE.match(request.POST.get('load', ''))
     except (KeyError, ValueError, TypeError, lumen.LumenError) as e:
         return JsonResponse({'success': False, 'message': 'Invalid request: %s' % e}, status=400)
+    should_stop = None
+    if load and _set_current_load(load.group(1), load.group(0)):
+        page_id, token = load.group(1), load.group(0)
+        should_stop = lambda: not _is_current_load(page_id, token)
 
     try:
         frames = lumen.sequence_frames(sequence)
@@ -270,7 +338,10 @@ def propose_boxes(request):
         roi, mask = lumen.roi_and_mask(frames, _lumen_cache_dir(),
                                        lumen.cache_key_for(sequence), params.erode)
         runner = lumen.Runner(frames, roi, mask, params, state)
-        rows = runner.process(range(start, end + 1))
+        rows = runner.process(range(start, end + 1), should_stop)
+    except lumen.Cancelled:
+        return JsonResponse({'success': False, 'cancelled': True,
+                             'message': 'Replaced by a newer load'}, status=409)
     except lumen.LumenError as e:
         return JsonResponse({'success': False, 'message': str(e)}, status=400)
     except Exception as e:
