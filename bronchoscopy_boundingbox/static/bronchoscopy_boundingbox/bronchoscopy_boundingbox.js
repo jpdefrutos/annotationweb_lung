@@ -286,11 +286,17 @@ function setupSegmentation() {
     }
 }
 
+// True once the user has started using the suggestion Name field themselves
+// (typed, pasted, clicked into it, selected text with the keyboard); false
+// again when a suggestion is selected or the selection is cleared. See proposals.js.
+var g_proposalNameInUse = false;
+
 // True while the user is typing in a text field, where Ctrl+C / Ctrl+D / Ctrl+Z
-// etc. keep their normal meaning - except the suggestion Name field, which gets
-// focus whenever a suggestion is selected, so the box shortcuts keep working.
+// etc. keep their normal meaning. The suggestion Name field gets focus whenever
+// a suggestion is selected, so there the box shortcuts keep working until the
+// user starts using the field (then Ctrl+Z undoes the typing, not a box action).
 function typingInField(e) {
-    if (e.target.id === 'proposalName') return false;
+    if (e.target.id === 'proposalName') return g_proposalNameInUse;
     // text-type fields only (isTextEntry, annotationweb.js): after clicking a
     // checkbox or button the box shortcuts keep working
     return isTextEntry(e.target);

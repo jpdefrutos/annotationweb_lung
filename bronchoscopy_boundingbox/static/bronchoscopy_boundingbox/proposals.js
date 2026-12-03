@@ -533,6 +533,7 @@ function selectProposal(p) {
     if (!p) {
         $('#selectedProposalInfo').html('<i>Click a dashed suggestion box in the image to select it.</i>');
         $('#proposalName').val('');
+        g_proposalNameInUse = false;
         redrawSequence();
         return;
     }
@@ -549,6 +550,7 @@ function selectProposal(p) {
 // part (the letter) is selected, so typing "1" turns "1,2,1,a" into "1,2,1,1".
 function fillProposalName(p) {
     var el = $('#proposalName').val(p.label)[0];
+    g_proposalNameInUse = false;  // filled by the page, not edited by the user
     var start = p.label === p.placeholder && p.letter ? p.label.lastIndexOf(',') + 1 : 0;
     el.setSelectionRange(start, p.label.length);
     return el;
@@ -958,6 +960,18 @@ function setupProposals() {
         var box = $('#showProposals');
         box.prop('checked', !box.prop('checked'));
         setProposalsVisible(box.prop('checked'));
+    });
+
+    // Once the user starts using the Name field, Ctrl+Z / Ctrl+C etc. act on its
+    // text instead of the boxes (typingInField). Focusing it by clicking or Tab
+    // counts too; selectProposal focuses it itself and then refills it, which
+    // makes it unused again.
+    $('#proposalName').on('input mousedown focus', function() {
+        g_proposalNameInUse = true;
+    }).keydown(function(e) {
+        // selecting text with the keyboard: Ctrl+A, Shift+Home/End
+        if ((e.ctrlKey && !e.shiftKey && e.which === 65) || (e.shiftKey && (e.which === 35 || e.which === 36)))
+            g_proposalNameInUse = true;
     });
 
     $('#renameTrackButton').click(renameSelectedTrack);
